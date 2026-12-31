@@ -1,0 +1,10 @@
+/.deps/
+/*.exe
+/*.o
+/*.dll
+/*.d
+/gcp
+/conversor
+/solucion.txt
+/resultados.csv
+__pycache__/

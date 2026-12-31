@@ -1,36 +1,38 @@
+/** @file sainv.hpp
+ * Inversa aproximada estabilizada mediante ortogonalización incompleta (algoritmo 7).
+ */
 #pragma once
-#include "matriz.h"
-#include "precond.h"
-#include <vector>
-#include <cmath>
+#include "precond.hpp"
 #include <algorithm>
-#include "vectores.h"
-#include <oneapi/tbb/blocked_range.h>
-#include <oneapi/tbb/parallel_for.h>
+#include <iterator>
 
-class sainv : public precond {
-    private:
-    Matriz Z;
-    Matriz Zt;
-    vector<double> Dinv;
-    mutable vector<double> y;
+namespace gcp {
+using std::vector;
+
+/** @brief Inversa aproximada estabilizada mediante ortogonalización incompleta (algoritmo 7). */
+class sainv final : public factorizado {
     double tau;
 
-    void Ax_disp(const vector<int>& idX, const vector<double>& valX, vector<double>& res, vector<int>& idRes, vector<int>& marca, int actual) const {
+    /**
+     * @brief Calcula A z_i a partir del soporte de z_i aprovechando la simetría de A.
+     * Las marcas identifican los índices activos en la columna actual.
+     */
+    void Ax_disp(const vector<int>& idX, const vector<double>& valX, vector<double>& res,
+            vector<int>& idRes, vector<int>& marca, int actual) const {
         const vector<double>& valA = A.getVal();
         const vector<int>& idColA = A.getIdCol();
         const vector<int>& iniFilA = A.getIniFil();
 
         idRes.clear();
 
-        for(int i = 0; i < idX.size(); ++i) {
+        for (std::size_t i = 0; i < idX.size(); ++i) {
             int fila = idX[i];
             double valor = valX[i];
 
-            for(int j = iniFilA[fila]; j < iniFilA[fila + 1]; ++j) {
+            for (int j = iniFilA[fila]; j < iniFilA[fila + 1]; ++j) {
                 int pos = idColA[j];
 
-                if(marca[pos] != actual) {
+                if (marca[pos] != actual) {
                     marca[pos] = actual;
                     res[pos] = 0.0;
                     idRes.push_back(pos);
@@ -41,41 +43,54 @@ class sainv : public precond {
         }
     }
 
+    /**
+     * @brief Registra una columna en la lista de incidencia de una fila.
+     */
     void agregar(vector<int>& lista, int columna) const {
-        if(find(lista.begin(), lista.end(), columna) == lista.end()) {
+        if (std::find(lista.begin(), lista.end(), columna) == lista.end()) {
             lista.push_back(columna);
         }
     }
 
+    /**
+     * @brief Retira una columna de la lista al descartar su coeficiente.
+     */
     void quitar(vector<int>& lista, int columna) const {
-        auto it = find(lista.begin(), lista.end(), columna);
+        auto it = std::find(lista.begin(), lista.end(), columna);
 
-        if(it != lista.end()) {
+        if (it != lista.end()) {
             lista.erase(it);
         }
     }
 
-    void actualizar(vector<int>& idJ, vector<double>& valJ, const vector<int>& idI, const vector<double>& valI, double alpha, int diagonal, vector<vector<int>>& porIndice, vector<int>& nuevoId, vector<double>& nuevoVal) const {
+    /**
+     * @brief Fusiona dos columnas ordenadas para calcular z_j - alfa z_i.
+     * Preserva la diagonal, descarta magnitudes menores que tau y actualiza
+     * las listas de incidencia usadas para localizar las siguientes columnas.
+     */
+    void actualizar(vector<int>& idJ, vector<double>& valJ, const vector<int>& idI,
+            const vector<double>& valI, double alpha, int diagonal, vector<vector<int>>& porIndice,
+            vector<int>& nuevoId, vector<double>& nuevoVal) const {
         nuevoId.clear();
         nuevoVal.clear();
 
         nuevoId.reserve(idJ.size() + idI.size());
         nuevoVal.reserve(valJ.size() + valI.size());
 
-        int a = 0;
-        int b = 0;
+        std::size_t a = 0;
+        std::size_t b = 0;
 
-        while(a < idJ.size() || b < idI.size()) {
+        while (a < idJ.size() || b < idI.size()) {
             int id;
             double valor;
             bool estaba;
 
-            if(b == idI.size() || (a < idJ.size() && idJ[a] < idI[b])) {
+            if (b == idI.size() || (a < idJ.size() && idJ[a] < idI[b])) {
                 id = idJ[a];
                 valor = valJ[a];
                 estaba = true;
                 ++a;
-            } else if(a == idJ.size() || idI[b] < idJ[a]) {
+            } else if (a == idJ.size() || idI[b] < idJ[a]) {
                 id = idI[b];
                 valor = -alpha * valI[b];
                 estaba = false;
@@ -88,15 +103,15 @@ class sainv : public precond {
                 ++b;
             }
 
-            if(id == diagonal || abs(valor) >= tau) {
+            if (id == diagonal || std::abs(valor) >= tau) {
                 nuevoId.push_back(id);
                 nuevoVal.push_back(valor);
 
-                if(!estaba) {
+                if (!estaba) {
                     agregar(porIndice[id], diagonal);
                 }
             } else {
-                if(estaba) {
+                if (estaba) {
                     quitar(porIndice[id], diagonal);
                 }
             }
@@ -106,11 +121,20 @@ class sainv : public precond {
         valJ.swap(nuevoVal);
     }
 
-    public:
-    sainv(const Matriz& matriz, double tolerancia) : precond(matriz) {
+public:
+    /**
+     * @brief Configura el descarte de SAINV.
+     * @param matriz Matriz del sistema.
+     * @param tolerancia Umbral absoluto tau.
+     */
+    sainv(const Matriz& matriz, double tolerancia) : factorizado(matriz) {
         tau = tolerancia;
     }
 
+    /**
+     * @brief Ortogonaliza las columnas de Z con el producto interno inducido por A.
+     * Cada pivote d_i = z_i^T A z_i se calcula después del descarte anterior.
+     */
     void construir() override {
         int n = A.getTam();
 
@@ -130,49 +154,48 @@ class sainv : public precond {
         vector<double> nuevoVal;
 
         Dinv.resize(n);
-        y.resize(n);
 
-        for(int i = 0; i < n; ++i) {
+        for (int i = 0; i < n; ++i) {
             idTemp[i].push_back(i);
             valTemp[i].push_back(1.0);
             porIndice[i].push_back(i);
         }
 
-        for(int i = 0; i < n; ++i) {
+        for (int i = 0; i < n; ++i) {
             Ax_disp(idTemp[i], valTemp[i], v, idV, marcaV, i);
 
             double d = 0.0;
 
-            for(int k = 0; k < idTemp[i].size(); ++k) {
+            for (std::size_t k = 0; k < idTemp[i].size(); ++k) {
                 int pos = idTemp[i][k];
 
-                if(marcaV[pos] == i) {
+                if (marcaV[pos] == i) {
                     d += valTemp[i][k] * v[pos];
                 }
             }
 
-            Dinv[i] = 1.0 / d;
+            Dinv[i] = positivo(1.0 / positivo(d, "El pivote de SAINV"), "El inverso de SAINV");
 
             candidatos.clear();
 
-            for(int k = 0; k < idV.size(); ++k) {
+            for (std::size_t k = 0; k < idV.size(); ++k) {
                 int pos = idV[k];
 
-                if(v[pos] == 0.0) {
+                if (v[pos] == 0.0) {
                     continue;
                 }
 
-                for(int h = 0; h < porIndice[pos].size(); ++h) {
+                for (std::size_t h = 0; h < porIndice[pos].size(); ++h) {
                     int j = porIndice[pos][h];
 
-                    if(j <= i) {
+                    if (j <= i) {
                         continue;
                     }
 
-                    auto it = lower_bound(idTemp[j].begin(), idTemp[j].end(), pos);
+                    auto it = std::lower_bound(idTemp[j].begin(), idTemp[j].end(), pos);
                     int indice = it - idTemp[j].begin();
 
-                    if(marcaP[j] != i) {
+                    if (marcaP[j] != i) {
                         marcaP[j] = i;
                         p[j] = 0.0;
                         candidatos.push_back(j);
@@ -182,10 +205,10 @@ class sainv : public precond {
                 }
             }
 
-            for(int k = 0; k < candidatos.size(); ++k) {
+            for (std::size_t k = 0; k < candidatos.size(); ++k) {
                 int j = candidatos[k];
 
-                if(p[j] == 0.0) {
+                if (p[j] == 0.0) {
                     continue;
                 }
 
@@ -195,56 +218,8 @@ class sainv : public precond {
             }
         }
 
-        int nnzZ = 0;
-
-        for(int i = 0; i < n; ++i) {
-            nnzZ += idTemp[i].size();
-        }
-
-        vector<double> valZt;
-        vector<int> idColZt;
-        vector<int> iniFilZt(n + 1);
-
-        valZt.reserve(nnzZ);
-        idColZt.reserve(nnzZ);
-
-        iniFilZt[0] = 0;
-
-        for(int i = 0; i < n; ++i) {
-            for(int j = 0; j < idTemp[i].size(); ++j) {
-                idColZt.push_back(idTemp[i][j]);
-                valZt.push_back(valTemp[i][j]);
-            }
-
-            iniFilZt[i + 1] = valZt.size();
-        }
-
-        Zt = Matriz(valZt, idColZt, iniFilZt);
-        Z = Zt.transponer();
-    }
-
-    void aplicar(const vector<double>& x, vector<double>& res) const override {
-        int n = Dinv.size();
-
-        if(res.size() != n) {
-            res.resize(n);
-        }
-
-        Zt.Ax(x, y);
-
-        oneapi::tbb::parallel_for(
-            oneapi::tbb::blocked_range<int>(0, n, 8192),
-            [&](const oneapi::tbb::blocked_range<int>& rango) {
-                for(int i = rango.begin(); i < rango.end(); ++i) {
-                    y[i] *= Dinv[i];
-                }
-            }
-        );
-
-        Z.Ax(y, res);
-    }
-
-    int nnz() const {
-        return Z.nnz();
+        guardarFactor(idTemp, valTemp);
     }
 };
+
+} // namespace gcp

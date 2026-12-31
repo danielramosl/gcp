@@ -1,146 +1,109 @@
-#include <algorithm>
-#include <chrono>
-#include <iomanip>
-#include <iostream>
-#include <string>
-#include <thread>
-#include <tuple>
-#include <vector>
-
+/** @file main.cpp
+ * Selección interactiva de un precondicionador y resolución de un sistema CSR.
+ */
+#include "entrada.hpp"
+#include "salida.hpp"
+#include "jacobi.hpp"
+#include "fsai.hpp"
+#include "sainv.hpp"
+#include "aib.hpp"
 #include <oneapi/tbb/global_control.h>
-
-#include "jacobi.h"
-#include "gradiente.h"
-#include "sainv.h"
-#include "fsai.h"
-#include "aib.h"
+#include <chrono>
+#include <limits>
+#include <memory>
+#include <thread>
 
 using namespace std;
+using namespace gcp;
 
-struct resultado {
-    string metodo;
-    int nnz;
-    double construccion;
-    double resolucion;
-    int iteraciones;
-    double residuo;
-    bool convergio;
-};
+namespace {
 
-template <class P>
-resultado evaluar(const string& nombre, P& prec, gradiente& metodoGC, double tol, int maxIter) {
-    cerr << "Construyendo " << nombre << "..." << flush;
-
-    auto inicio = chrono::steady_clock::now();
-    prec.construir();
-    auto fin = chrono::steady_clock::now();
-
-    double construccion = chrono::duration<double>(fin - inicio).count();
-
-    cerr << " terminado en " << fixed << setprecision(6) << construccion << " s\n";
-    cerr << "Resolviendo con " << nombre << "..." << flush;
-
-    metodoGC.gcp(tol, maxIter, prec);
-
-    auto [resolucion, iteraciones, residuo, convergio] = metodoGC.getEstado();
-
-    cerr << " terminado\n";
-
-    return {nombre, prec.nnz(), construccion, resolucion, iteraciones, residuo, convergio};
+/**
+ * @brief Permite usar los ajustes fijos de la sección 4.5 o introducir otros.
+ * @return Opciones validadas para una sola ejecución.
+ */
+Opciones configurar() {
+    Opciones op;
+    cout << "\nSeleccione un precondicionador\n"
+         << "  1. Jacobi\n  2. FSAI\n  3. SAINV\n  4. AIB\n";
+    op.metodo = static_cast<Metodo>(pedirNumero<int>("Opción", 1, 4));
+    constexpr double maxReal = numeric_limits<double>::max();
+    if (op.metodo != Metodo::Jacobi) {
+        op.tau = op.metodo == Metodo::SAINV ? 0.2 : 0.1;
+        cout << "\nHiperparámetros\n  1. Valores ajustados del artículo (sección 4.5)\n"
+             << "  2. Valores personalizados\n";
+        if (pedirNumero<int>("Opción", 1, 2) == 2) {
+            if (op.metodo == Metodo::FSAI)
+                op.q = pedirNumero<int>("Nivel q (entero positivo)", 1, INT_MAX);
+            else
+                op.tau = pedirNumero<double>("Tau (no negativo)", 0, maxReal);
+            if (op.metodo == Metodo::AIB)
+                op.l = pedirNumero<int>("Máximo l (entero no negativo)", 0, INT_MAX);
+        }
+        if (op.metodo == Metodo::FSAI) cout << "q = " << op.q << '\n';
+        else cout << "Tau = " << op.tau << '\n';
+        if (op.metodo == Metodo::AIB) cout << "l = " << op.l << '\n';
+    }
+    op.tolerancia = pedirNumero<double>("Tolerancia", numeric_limits<double>::min(),
+                                         maxReal, op.tolerancia);
+    op.maxIter = pedirNumero<int>("Máximo de iteraciones", 0, INT_MAX, op.maxIter);
+    const int disponibles = max(1u, thread::hardware_concurrency());
+    op.hilos = pedirNumero<int>("Número de hilos", 1, INT_MAX, disponibles);
+    return op;
 }
 
-void imprimir_csv(const resultado& r) {
-    cout << r.metodo << ","
-         << r.nnz << ","
-         << fixed << setprecision(6)
-         << r.construccion << ","
-         << r.resolucion << ","
-         << r.construccion + r.resolucion << ","
-         << r.iteraciones << ","
-         << scientific << setprecision(6)
-         << r.residuo << ","
-         << (r.convergio ? "Si" : "No")
-         << "\n";
+/**
+ * @brief Instancia únicamente el método elegido, sin construir los demás.
+ * @return Precondicionador que conserva una referencia a A.
+ */
+unique_ptr<precond> seleccionar(const Matriz& A, const Opciones& op) {
+    switch (op.metodo) {
+        case Metodo::Jacobi: return make_unique<jacobi>(A);
+        case Metodo::FSAI: return make_unique<fsai>(A, op.q);
+        case Metodo::SAINV: return make_unique<sainv>(A, op.tau);
+        case Metodo::AIB: return make_unique<aib>(A, op.tau, op.l);
+    }
+    throw invalid_argument("Precondicionador desconocido.");
 }
 
+} // namespace
+
+/**
+ * @brief Lee, configura, resuelve y registra un único sistema.
+ * @return 0 si se completó la ejecución, 1 si ocurrió un error.
+ */
 int main() {
-    unsigned int hilos = thread::hardware_concurrency();
+    iniciarTerminal();
+    try {
+        cout << "Gradiente conjugado precondicionado\n";
+        string archivo = pedirRuta("Archivo de entrada CSR: ");
+        auto [A, b] = leerSistema(archivo);
+        cout << "Dimensión: " << A.getTam() << "\nnnz(A): " << A.nnz() << '\n';
+        Opciones op = configurar();
+        using Control = oneapi::tbb::global_control;
+        Control limite(Control::max_allowed_parallelism, op.hilos);
+        auto M = seleccionar(A, op);
 
-    if(hilos == 0) {
-        hilos = 1;
+        using Reloj = chrono::steady_clock;
+        using Segundos = chrono::duration<double>;
+        cout << "\nConstruyendo el precondicionador...\n" << flush;
+        auto inicio = Reloj::now();
+        M->construir();
+        double construccion = Segundos(Reloj::now() - inicio).count();
+
+        cout << "Resolviendo el sistema...\n" << flush;
+        inicio = Reloj::now();
+        auto sol = gradiente(A, b, *M, op.tolerancia, op.maxIter);
+        double resolucion = Segundos(Reloj::now() - inicio).count();
+
+        double estimado = sol.residuo;
+        sol.residuo = verificarResiduo(A, b, sol.x);
+        if (estimado <= op.tolerancia && sol.residuo > op.tolerancia)
+            cout << "El residuo de la recurrencia (" << estimado << ") alcanzó la tolerancia, "
+                    "pero el de b - Ax la supera. Se conserva la última aproximación.\n";
+        informar(archivo, A, op, {M->nnz(), construccion, resolucion}, sol);
+    } catch (const exception& e) {
+        cerr << "Error: " << e.what() << '\n';
+        return 1;
     }
-
-    oneapi::tbb::global_control limite(oneapi::tbb::global_control::max_allowed_parallelism, hilos);
-
-    int n;
-    int nnz;
-
-    cin >> n;
-    cin >> nnz;
-
-    vector<double> valores(nnz);
-    for(int i = 0; i < nnz; ++i) {
-        cin >> valores[i];
-    }
-
-    vector<int> columnas(nnz);
-    for(int i = 0; i < nnz; ++i) {
-        cin >> columnas[i];
-    }
-
-    vector<int> inicioFilas(n + 1);
-    for(int i = 0; i < n + 1; ++i) {
-        cin >> inicioFilas[i];
-    }
-
-    vector<double> b(n);
-    for(int i = 0; i < n; ++i) {
-        cin >> b[i];
-    }
-
-    Matriz A(valores, columnas, inicioFilas);
-
-    double tol = 1e-10;
-    int maxIter = 1000000;
-
-    double tauSAINV = 0.1;
-    int qFSAI = 1;
-    double tauAIB = 0.01;
-    int lAIB = 20;
-
-    cerr << "\n";
-    cerr << "Dimension:  " << n << "\n";
-    cerr << "nnz(A):     " << nnz << "\n";
-    cerr << "Hilos:      " << hilos << "\n";
-    cerr << "Tolerancia: " << scientific << setprecision(2) << tol << "\n";
-    cerr << "Tau SAINV:  " << fixed << setprecision(2) << tauSAINV << "\n";
-    cerr << "q FSAI:     " << qFSAI << "\n";
-    cerr << "Tau AIB:    " << fixed << setprecision(2) << tauAIB << "\n";
-    cerr << "l AIB:      " << lAIB << "\n\n";
-
-    gradiente metodoGC(A, b);
-
-    sainv prec_sainv(A, tauSAINV);
-    fsai prec_fsai(A, qFSAI);
-    aib prec_aib(A, tauAIB, lAIB);
-    jacobi prec_jacobi(A);
-
-    vector<resultado> resultados;
-
-    resultados.push_back(evaluar("GCP SAINV", prec_sainv, metodoGC, tol, maxIter));
-    resultados.push_back(evaluar("GCP FSAI", prec_fsai, metodoGC, tol, maxIter));
-    resultados.push_back(evaluar("GCP AIB", prec_aib, metodoGC, tol, maxIter));
-    resultados.push_back(evaluar("GCP Jacobi", prec_jacobi, metodoGC, tol, maxIter));
-
-    sort(resultados.begin(), resultados.end(), [](const resultado& a, const resultado& b) {
-        return a.construccion + a.resolucion < b.construccion + b.resolucion;
-    });
-
-    cout << "metodo,nnzM,construccion,resolucion,total,iteraciones,residuo,convergio\n";
-
-    for(int i = 0; i < resultados.size(); ++i) {
-        imprimir_csv(resultados[i]);
-    }
-
-    return 0;
 }
